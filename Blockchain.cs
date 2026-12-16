@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -14,7 +14,7 @@ namespace BCC
 {
     class Aux
     {
-        private static String Blake(String data) { return ""; }
+        private static String Blake(String data) { return Blake3.Hasher.Hash(Encoding.UTF8.GetBytes(data)).ToString(); }
 
         private static String SHA(String data)
         {
@@ -29,16 +29,40 @@ namespace BCC
             }
         }
 
-        public static String Hash(String data) { return Aux.SHA(data); }
+        public static String Hash(String data) { return Aux.Blake(data); }
 
-        public static void Log(String log) { Console.WriteLine(log); }
+        public static event Action<string>? Logged;
+        public static void Log(String log) { Logged?.Invoke(log); }
     }
 
     class Network
     {
         List<Node> nodes = new List<Node>();
         List<Data> pool = new List<Data>();   
-        bool mining_on;
+        public IReadOnlyList<Node> Nodes => nodes.AsReadOnly();
+        public int PendingCount => pool.Count;
+
+        public int latency_ms = 100;      // базовая задержка доставки пакета
+        public double loss_rate = 0.05;   // вероятность потери пакета (0..1)
+        public int hb_interval_ms = 400;  // период пульса узла
+        public int timeout_ms = 1500;     // молчание дольше этого — узел «умер»
+
+        public void Deliver(Action on_delivered)
+        {
+            Task.Run(() =>
+            {
+                if (rnd.NextDouble() < loss_rate) return; // пакет потерялся в канале
+                Task.Delay(rnd.Next(latency_ms) + latency_ms / 2).Wait();
+                on_delivered();
+            });
+        }
+
+        // узел проявил активность — обновляем время, когда его последний раз видели
+        public void Touch(Node n) { n.Touch(); }
+
+        // живость вычисляется, а не хранится
+        public bool IsAlive(Node n) { return n.LastSeenAgeMs() <= timeout_ms; }
+
 
         public void BroadcastChain(Node sender, Blockchain chain)
         {
@@ -47,11 +71,17 @@ namespace BCC
 
         public void Synchronize()
         {
-            Blockchain best = null;
+            Blockchain? best = null;
 
             foreach (var n in nodes)
             {
-                if (!n.IsRunning()) continue;  //В мыслях есть добавить задержку: если узел не отвечает через определеннное время -> он не работает
+                bool alive = IsAlive(n);
+
+                // детекция переходов жив <-> мёртв (раньше узел «умирал» мгновенно по флагу)
+                if (alive && !n.ReportedAlive()) { Aux.Log("[net] node " + n.name + " is BACK"); n.MarkAlive(); }
+                if (!alive && n.ReportedAlive()) { Aux.Log("[net] node " + n.name + " LOST (timeout)"); n.MarkDead(); }
+
+                if (!alive) continue; // «умерший» в консенсусе не участвует
                 Blockchain c = n.Get_blockchain();
                 if (c.Check() && (best == null || c.Count() > best.Count()))
                     best = c;
@@ -60,7 +90,8 @@ namespace BCC
             if (best == null) return;
 
             foreach (var n in nodes)
-                n.ReceiveChain(null, best);
+                if (IsAlive(n))
+                    Deliver(() => n.ReceiveChain(null, best));
         }
 
         public void Enter(String name, User user)
@@ -86,38 +117,35 @@ namespace BCC
             return false;
         }
 
-        public void Start(byte zeros, int tick_ms)
+        public void Tick(byte difficulty = 0)
         {
-            mining_on = true;
-            Task.Run(() =>
+            Synchronize();
+            //Node? miner = nodes.FirstOrDefault(n => n.miner && n.IsRunning());
+            //if (miner == null || pool.Count == 0) return;
+            Node miner = null;  //теперь ищется живой майнер
+            foreach (var n in nodes)
+                if (n.miner && IsAlive(n) && (miner == null || n.ChainLength() > miner.ChainLength()))
+                    miner = n;
+
+            if (miner == null || mempool.Count == 0) continue; // живых майнеров нет — пул копится
+
+
+            Data tx = pool[0];
+            pool.RemoveAt(0);
+
+            if (miner.AddBlock(tx, difficulty))
             {
-                while (mining_on)
-                {
-                    Task.Delay(tick_ms).Wait();
-                    Synchronize();
+                foreach (var n in nodes)
+                    if (n.GetUser() != null && n.GetUser().GetName() == tx.GetReceiver())
+                    { n.GetUser().Deposit(tx.GetAmount()); break; }
 
-                    Node miner = nodes.FirstOrDefault(n => n.miner && n.IsRunning());
-                    if (miner == null || pool.Count == 0) continue; 
-
-                    Data tx = pool[0];
-                    pool.RemoveAt(0);
-
-                    if (miner.AddBlock(tx))
-                    {
-                        foreach (var n in nodes) 
-                            if (n.GetUser() != null && n.GetUser().GetName() == tx.GetReceiver())
-                            { n.GetUser().Deposit(tx.GetAmount()); break; }
-
-                        miner.Give_salary(13);
-
-                        BroadcastChain(miner, miner.Get_blockchain());
-                    }
-                    else pool.Insert(0, tx); 
-                }
-            });
+                miner.Give_salary(13 * difficulty);
+                BroadcastChain(miner, miner.Get_blockchain());
+            }
+            else pool.Insert(0, tx);
         }
 
-        Node Find(String name) { return nodes.FirstOrDefault(n => n.name == name); }
+        Node? Find(String name) { return nodes.FirstOrDefault(n => n.name == name); }
         public void On_node(String name) { Find(name)?.On(); }
         public void Off_node(String name) { Find(name)?.Off(); }
 
@@ -137,11 +165,19 @@ namespace BCC
     class Node
     {
         public String name;
+        public String Name => name;
         bool running;
         public bool miner { get; set; }
         User user;
         Blockchain blockchain;
         Network net;
+
+
+        DateTime last_seen;
+        bool reported_alive;
+        object chain_lock = new object();
+        Task heartbeat;
+
 
         public Node(String name, User user, Blockchain blockchain, Network net)
         {
@@ -150,7 +186,24 @@ namespace BCC
             this.blockchain = blockchain;
             this.net = net;
 
-            On();
+            last_seen = DateTime.UtcNow; // иначе новый узел мгновенно «умирает» до первого пульса
+            reported_alive = true;
+            running = true;
+
+            heartbeat = Heartbeat(); // запускаем пульс
+            Aux.Log("Node " + name + " is ON now");
+
+            //On();
+        }
+
+        //  пульс — пока узел работает, он регулярно подаёт голос через канал
+        async Task Heartbeat()
+        {
+            while (true)
+            {
+                if (running) net.Deliver(() => net.Touch(this));
+                await Task.Delay(net.hb_interval_ms);
+            }
         }
 
         public void On()
@@ -166,9 +219,18 @@ namespace BCC
             Aux.Log("Node " + name + " is OFF now");
         }
 
-        public bool ReceiveChain(Node from, Blockchain input)
+        public void Touch() { lock (chain_lock) last_seen = DateTime.UtcNow; }
+        public long LastSeenAgeMs() { lock (chain_lock) return (long)(DateTime.UtcNow - last_seen).TotalMilliseconds; }
+        public bool ReportedAlive() { return reported_alive; }
+        public void MarkAlive() { reported_alive = true; }
+        public void MarkDead() { reported_alive = false; }
+        public int ChainLength() { lock (chain_lock) return blockchain.Count(); }
+
+        public bool ReceiveChain(Node? from, Blockchain input)
         {
             if (!running) { Aux.Log("[" + name + "] offline and ignoring"); return false; }
+            Touch(); // NEW: входящий пакет — тоже признак жизни
+
             if (input != null && input.Count() > blockchain.Count() && input.Check())
             {
                 blockchain = input.Get_clone();
@@ -178,10 +240,10 @@ namespace BCC
             return false;
         }
 
-        public bool AddBlock(Data data)
+        public bool AddBlock(Data data, byte? difficulty = null)
         {
             if (!running) return false;
-            blockchain.AddBlock(data);
+            blockchain.AddBlock(data, difficulty);
             Aux.Log("[" + name + "] mined block #" + (blockchain.Count() - 1));
             return true;
         }
@@ -220,6 +282,7 @@ namespace BCC
         public User(String name, uint count) { this.name = name; this.count = count; }
 
         public String GetName() { return name; }
+        public uint Balance => count;
 
         public bool Withdraw(uint amount)
         {
@@ -249,6 +312,7 @@ namespace BCC
         }
 
         public override String ToString() { return sender + receiver + amount.ToString() + desc; } // FIX: был private-метод "toString", Block вызывал object.ToString()
+        public String Description => desc;
         public String GetSender() { return sender; }
         public String GetReceiver() { return receiver; }
         public uint GetAmount() { return amount; }
@@ -290,6 +354,13 @@ namespace BCC
             } while (!hash.StartsWith(target));
         }
 
+        public int Index => index;
+        public String Hash => hash;
+        public String PreviousHash => previous_hash;
+        public int Nonce => mine_aux;
+        public Data Transaction => data;
+        public int TransactionCount => index == 0 ? 0 : 1;
+
         public String Get_hash() { return hash; }
         public String Get_previous_hash() { return previous_hash; }
     }
@@ -307,27 +378,35 @@ namespace BCC
             time = 0;
             if (!with_genesis) return;
 
-            chain.Add(new Block(chain.Count, new Data(null, null, 0, "Genesis"), "0", time));
+            chain.Add(new Block(chain.Count, new Data("", "", 0, "Genesis"), "0", time));
             chain[0].Mine(zeros);
             time = 1;
         }
 
-        public void AddBlock(Data data)
+        public void AddBlock(Data data, byte? difficulty = null)
         {
             Block input = new Block(chain.Count, data, chain[chain.Count - 1].Get_hash(), time);
-            input.Mine(zeros);
+            input.Mine(difficulty ?? zeros);
             chain.Add(input);
             time++;
         }
 
+        public bool CheckBlock(int index)
+        {
+            if (index < 0 || index >= chain.Count)
+                return false;
+
+            Block block = chain[index];
+            string previousHash = index == 0 ? "0" : chain[index - 1].Get_hash();
+            return block.Index == index && block.Get_hash() == block.Calc_hash() &&
+                block.Get_previous_hash() == previousHash;
+        }
+
         public bool Check()
         {
-            if (chain.Count > 1)
-                for (int i = 1; i < chain.Count; i++)
-                {
-                    if (chain[i].Get_hash() != chain[i].Calc_hash()) return false;
-                    if (chain[i].Get_previous_hash() != chain[i - 1].Get_hash()) return false;
-                }
+            for (int i = 0; i < chain.Count; i++)
+                if (!CheckBlock(i)) return false;
+
             return true;
         }
 
@@ -339,45 +418,8 @@ namespace BCC
             return output;
         }
 
+        public IReadOnlyList<Block> Blocks => chain.AsReadOnly();
         public int Count() { return chain.Count; }
     }
 
-    static class Program
-    {
-        [STAThread]
-        static void Main()
-        {
-            var hub = new Network();
-            hub.Enter("Fx1Node", new User("Fx1", 42));
-            hub.Enter("Fx2Node", new User("Fx2", 42));
-            hub.Enter("Fx3Node", new User("Fx3", 24));
-            hub.Enter("Fx4Node", new User("Fx4", 42));
-
-            Aux.Log(hub.List());
-
-            hub.Set_miner("Fx2Node");
-            hub.Start(0, 1000); 
-
-            hub.Transaction("Fx1", "Fx2", 10);
-            hub.Transaction("Fx2", "Fx3", 5);
-
-            Console.ReadKey();
-            hub.Off_node("Fx2Node");   
-            hub.Set_miner("Fx1Node");  
-            hub.Transaction("Fx3", "Fx1", 7);
-
-            Console.ReadKey();
-            hub.On_node("Fx2Node");    
-
-            Aux.Log(hub.List());
-
-            Console.ReadLine();
-        }
-    }
 }
-
-
-
-
-
-
